@@ -8,4 +8,4 @@
  * Leave it blank ("") while testing locally before backend deployment;
  * the UI will display a clean setup banner instead of crashing.
  */
-const APPS_SCRIPT_URL = "";
+const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwnWU9fJ4yl4bgAQ_dtBKAjp7SUjkpaq4A87DT5cSSISqnUJWSsHVZdJoIDOVChqk0r/exec";
