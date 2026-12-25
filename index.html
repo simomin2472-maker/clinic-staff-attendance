@@ -190,6 +190,13 @@
 
         <div id="cameraFallbackBox" class="hidden rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"></div>
 
+        <div id="detectorFallbackBanner" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+          <span id="detectorFallbackText">Face detector unavailable on this device — proceeding with live camera</span>
+          <button id="retryDetectorBtn" type="button" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition">
+            Retry Detector
+          </button>
+        </div>
+
         <div class="relative rounded-xl overflow-hidden bg-slate-900 w-full max-w-md mx-auto aspect-[4/3] max-h-72 flex items-center justify-center">
           <div id="cameraPlaceholder" class="text-center px-4 text-slate-300 space-y-2">
             <svg class="w-10 h-10 mx-auto text-slate-400" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
@@ -199,6 +206,10 @@
             <p id="cameraPlaceholderText" class="text-xs">Select your name first to open camera.</p>
           </div>
           <video id="selfieVideo" autoplay playsinline muted class="hidden w-full h-full object-cover scale-x-[-1]"></video>
+          <canvas id="faceOverlayCanvas" class="hidden pointer-events-none absolute inset-0 w-full h-full scale-x-[-1]"></canvas>
+          <div id="faceStatusOverlay" class="hidden pointer-events-none absolute bottom-2 left-2 right-2 flex justify-center">
+            <span id="faceStatusPill" class="px-3 py-1 rounded-full text-[11px] font-bold shadow-md text-center max-w-full"></span>
+          </div>
           <img id="selfiePreviewImg" alt="Captured selfie preview" class="hidden w-full h-full object-cover" />
           <canvas id="selfieCanvas" class="hidden"></canvas>
         </div>

@@ -5,6 +5,13 @@
   'use strict';
 
   const SESSION_PASSCODE_KEY = 'clinic_admin_passcode';
+  const MEDIAPIPE_VISION_BUNDLE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+  const MEDIAPIPE_WASM_DIR = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+  const MEDIAPIPE_FACE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+  const FACE_DETECTOR_TIMEOUT_MS = 8000;
+  const FACE_DETECT_INTERVAL_MS = 200;
+  const FACE_MIN_CONFIDENCE = 0.55;
+  const FACE_MIN_SIZE_RATIO = 0.14;
 
   const state = {
     isConfigured: false,
@@ -37,6 +44,19 @@
       stream: null,
       selfieBase64: '',
       sizeKb: 0
+    },
+    faceDetector: {
+      instance: null,
+      initPromise: null,
+      status: 'idle', // 'idle' | 'loading' | 'ready' | 'fallback'
+      delegateUsed: '',
+      timerId: null,
+      lastTimestampMs: 0,
+      gate: {
+        canCapture: false,
+        code: 'idle',
+        message: ''
+      }
     },
     selectedPunchStaffId: '',
     isSubmittingPunch: false,
@@ -79,10 +99,15 @@
 
     selfieStatusBadge: document.getElementById('selfieStatusBadge'),
     cameraFallbackBox: document.getElementById('cameraFallbackBox'),
+    detectorFallbackBanner: document.getElementById('detectorFallbackBanner'),
+    retryDetectorBtn: document.getElementById('retryDetectorBtn'),
     cameraPlaceholder: document.getElementById('cameraPlaceholder'),
     cameraPlaceholderText: document.getElementById('cameraPlaceholderText'),
     cameraHelperMsg: document.getElementById('cameraHelperMsg'),
     selfieVideo: document.getElementById('selfieVideo'),
+    faceOverlayCanvas: document.getElementById('faceOverlayCanvas'),
+    faceStatusOverlay: document.getElementById('faceStatusOverlay'),
+    faceStatusPill: document.getElementById('faceStatusPill'),
     selfiePreviewImg: document.getElementById('selfiePreviewImg'),
     selfieCanvas: document.getElementById('selfieCanvas'),
     startCameraBtn: document.getElementById('startCameraBtn'),
@@ -646,14 +671,297 @@
       el.captureSelfieBtn.disabled = true;
       el.retakeSelfieBtn.disabled = false;
     } else if (hasStream) {
+      const canCaptureFace =
+        state.faceDetector.status === 'fallback' ||
+        (state.faceDetector.status === 'ready' && state.faceDetector.gate.canCapture);
       el.startCameraBtn.disabled = true;
-      el.captureSelfieBtn.disabled = false;
+      el.captureSelfieBtn.disabled = !canCaptureFace;
       el.retakeSelfieBtn.disabled = true;
     } else {
       el.startCameraBtn.disabled = false;
       el.captureSelfieBtn.disabled = true;
       el.retakeSelfieBtn.disabled = true;
     }
+  }
+
+  function evaluateFaceDetections(detections, videoWidth, videoHeight) {
+    const list = Array.isArray(detections) ? detections : [];
+    if (list.length === 0) {
+      return {
+        valid: false,
+        code: 'no_face',
+        tone: 'rose',
+        message: 'No face detected — look at the camera in good light (lower mask if wearing one).',
+        box: null
+      };
+    }
+    if (list.length >= 2) {
+      return {
+        valid: false,
+        code: 'multiple_faces',
+        tone: 'rose',
+        message: 'Multiple faces detected — only 1 person allowed in frame.',
+        box: null
+      };
+    }
+    const det = list[0];
+    const box = det && det.boundingBox ? det.boundingBox : null;
+    if (
+      !box ||
+      !videoWidth ||
+      !videoHeight ||
+      box.width < videoWidth * FACE_MIN_SIZE_RATIO ||
+      box.height < videoHeight * FACE_MIN_SIZE_RATIO
+    ) {
+      return {
+        valid: false,
+        code: 'too_small',
+        tone: 'amber',
+        message: 'Move slightly closer to the camera.',
+        box: box
+      };
+    }
+    return {
+      valid: true,
+      code: 'valid',
+      tone: 'emerald',
+      message: 'Face detected \u2713 Ready to capture',
+      box: box
+    };
+  }
+
+  function setFaceStatusOverlay(tone, message) {
+    if (!message) {
+      el.faceStatusOverlay.classList.add('hidden');
+      return;
+    }
+    let palette = 'bg-slate-900/85 text-white border border-slate-600';
+    if (tone === 'emerald') {
+      palette = 'bg-emerald-600/90 text-white border border-emerald-300/60';
+    } else if (tone === 'amber') {
+      palette = 'bg-amber-500/95 text-amber-950 border border-amber-200';
+    } else if (tone === 'rose') {
+      palette = 'bg-rose-600/90 text-white border border-rose-300/60';
+    }
+    el.faceStatusPill.className = 'px-3 py-1 rounded-full text-[11px] font-bold shadow-md text-center max-w-full ' + palette;
+    el.faceStatusPill.textContent = message;
+    el.faceStatusOverlay.classList.remove('hidden');
+  }
+
+  function clearFaceOverlay() {
+    if (el.faceOverlayCanvas) {
+      const ctx = el.faceOverlayCanvas.getContext('2d');
+      if (ctx && el.faceOverlayCanvas.width && el.faceOverlayCanvas.height) {
+        ctx.clearRect(0, 0, el.faceOverlayCanvas.width, el.faceOverlayCanvas.height);
+      }
+      el.faceOverlayCanvas.classList.add('hidden');
+    }
+    if (el.faceStatusOverlay) {
+      el.faceStatusOverlay.classList.add('hidden');
+    }
+  }
+
+  function drawFaceOverlayBox(box, videoWidth, videoHeight) {
+    if (!el.faceOverlayCanvas || !el.selfieVideo) {
+      return;
+    }
+    const dispW = el.selfieVideo.clientWidth || 0;
+    const dispH = el.selfieVideo.clientHeight || 0;
+    if (!dispW || !dispH || !videoWidth || !videoHeight || !box) {
+      clearFaceOverlay();
+      return;
+    }
+
+    if (el.faceOverlayCanvas.width !== dispW || el.faceOverlayCanvas.height !== dispH) {
+      el.faceOverlayCanvas.width = dispW;
+      el.faceOverlayCanvas.height = dispH;
+    }
+    el.faceOverlayCanvas.classList.remove('hidden');
+
+    const ctx = el.faceOverlayCanvas.getContext('2d');
+    ctx.clearRect(0, 0, dispW, dispH);
+
+    // Match CSS object-cover mapping onto the visible preview container
+    const scale = Math.max(dispW / videoWidth, dispH / videoHeight);
+    const offsetX = (dispW - videoWidth * scale) / 2;
+    const offsetY = (dispH - videoHeight * scale) / 2;
+
+    const x = box.originX * scale + offsetX;
+    const y = box.originY * scale + offsetY;
+    const w = box.width * scale;
+    const h = box.height * scale;
+
+    ctx.save();
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 2.5;
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.08)';
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, 10);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+    }
+    ctx.restore();
+  }
+
+  async function initFaceDetector(forceRetry) {
+    if (state.faceDetector.instance && !forceRetry) {
+      state.faceDetector.status = 'ready';
+      el.detectorFallbackBanner.classList.add('hidden');
+      return state.faceDetector.instance;
+    }
+    if (state.faceDetector.initPromise && !forceRetry) {
+      return state.faceDetector.initPromise;
+    }
+
+    state.faceDetector.status = 'loading';
+    state.faceDetector.gate = { canCapture: false, code: 'loading', message: 'Loading face detector...' };
+    el.detectorFallbackBanner.classList.add('hidden');
+    if (state.camera.stream) {
+      setFaceStatusOverlay('slate', 'Loading face detector...');
+    }
+    updateCameraControlsState();
+
+    let timedOut = false;
+    const loadTask = (async function () {
+      const visionMod = await import(MEDIAPIPE_VISION_BUNDLE_URL);
+      const filesetResolver = await visionMod.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_DIR);
+
+      const createWithDelegate = function (delegate) {
+        return visionMod.FaceDetector.createFromOptions(filesetResolver, {
+          baseOptions: {
+            modelAssetPath: MEDIAPIPE_FACE_MODEL_URL,
+            delegate: delegate
+          },
+          runningMode: 'VIDEO',
+          minDetectionConfidence: FACE_MIN_CONFIDENCE
+        });
+      };
+
+      let detector = null;
+      let delegateUsed = 'GPU';
+      try {
+        detector = await createWithDelegate('GPU');
+      } catch (gpuErr) {
+        delegateUsed = 'CPU';
+        detector = await createWithDelegate('CPU');
+      }
+
+      state.faceDetector.instance = detector;
+      state.faceDetector.delegateUsed = delegateUsed;
+      if (!timedOut) {
+        state.faceDetector.status = 'ready';
+        el.detectorFallbackBanner.classList.add('hidden');
+      }
+      return detector;
+    })();
+
+    state.faceDetector.initPromise = loadTask;
+
+    let timeoutId = null;
+    const timeoutPromise = new Promise(function (_, reject) {
+      timeoutId = setTimeout(function () {
+        timedOut = true;
+        reject(new Error('Face detector load timed out after ' + (FACE_DETECTOR_TIMEOUT_MS / 1000) + 's'));
+      }, FACE_DETECTOR_TIMEOUT_MS);
+    });
+
+    try {
+      const instance = await Promise.race([loadTask, timeoutPromise]);
+      clearTimeout(timeoutId);
+      updateCameraControlsState();
+      return instance;
+    } catch (err) {
+      clearTimeout(timeoutId);
+      state.faceDetector.initPromise = null;
+      if (!state.faceDetector.instance) {
+        state.faceDetector.status = 'fallback';
+        state.faceDetector.gate = { canCapture: true, code: 'fallback', message: '' };
+        el.detectorFallbackBanner.classList.remove('hidden');
+        if (state.camera.stream) {
+          clearFaceOverlay();
+        }
+      }
+      updateCameraControlsState();
+      return null;
+    }
+  }
+
+  function stopFaceDetectionLoop() {
+    if (state.faceDetector.timerId !== null) {
+      clearTimeout(state.faceDetector.timerId);
+      state.faceDetector.timerId = null;
+    }
+    state.faceDetector.gate = {
+      canCapture: state.faceDetector.status === 'fallback',
+      code: 'idle',
+      message: ''
+    };
+    clearFaceOverlay();
+  }
+
+  function startFaceDetectionLoop() {
+    stopFaceDetectionLoop();
+    if (!state.camera.stream || state.faceDetector.status !== 'ready' || !state.faceDetector.instance) {
+      return;
+    }
+
+    const tick = function () {
+      if (
+        !state.camera.stream ||
+        state.activeTab !== 'attendance' ||
+        document.hidden ||
+        !getCameraEligibility().allowed ||
+        state.faceDetector.status !== 'ready' ||
+        !state.faceDetector.instance
+      ) {
+        stopFaceDetectionLoop();
+        updateCameraControlsState();
+        return;
+      }
+
+      const video = el.selfieVideo;
+      if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        try {
+          const nowMs = Math.floor(performance.now());
+          const ts = nowMs > state.faceDetector.lastTimestampMs ? nowMs : state.faceDetector.lastTimestampMs + 1;
+          state.faceDetector.lastTimestampMs = ts;
+
+          const result = state.faceDetector.instance.detectForVideo(video, ts);
+          const evalRes = evaluateFaceDetections(
+            result && result.detections,
+            video.videoWidth,
+            video.videoHeight
+          );
+
+          state.faceDetector.gate = {
+            canCapture: evalRes.valid,
+            code: evalRes.code,
+            message: evalRes.message
+          };
+
+          if (evalRes.valid && evalRes.box) {
+            drawFaceOverlayBox(evalRes.box, video.videoWidth, video.videoHeight);
+          } else if (el.faceOverlayCanvas) {
+            const ctx = el.faceOverlayCanvas.getContext('2d');
+            if (ctx && el.faceOverlayCanvas.width && el.faceOverlayCanvas.height) {
+              ctx.clearRect(0, 0, el.faceOverlayCanvas.width, el.faceOverlayCanvas.height);
+            }
+          }
+          setFaceStatusOverlay(evalRes.tone, evalRes.message);
+          updateCameraControlsState();
+        } catch (detectErr) {
+          // Guard transient frame errors without breaking the camera loop
+        }
+      }
+
+      state.faceDetector.timerId = setTimeout(tick, FACE_DETECT_INTERVAL_MS);
+    };
+
+    tick();
   }
 
   async function startCamera() {
@@ -675,6 +983,9 @@
 
     stopCameraStream();
 
+    // Start lazy loading MediaPipe FaceDetector in parallel with camera stream startup
+    const detectorPromise = initFaceDetector(false);
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
@@ -682,8 +993,9 @@
       });
 
       // Guard if staff changed or logged out while permission prompt was open
-      if (!getCameraEligibility().allowed) {
+      if (!getCameraEligibility().allowed || state.activeTab !== 'attendance') {
         stream.getTracks().forEach(function (t) { t.stop(); });
+        stopFaceDetectionLoop();
         updateCameraControlsState();
         return;
       }
@@ -696,8 +1008,20 @@
       el.selfiePreviewImg.classList.add('hidden');
       el.selfieVideo.classList.remove('hidden');
 
+      if (state.faceDetector.status === 'loading') {
+        setFaceStatusOverlay('slate', 'Loading face detector...');
+      }
       updateCameraControlsState();
+
+      await detectorPromise;
+      if (state.camera.stream && state.activeTab === 'attendance' && getCameraEligibility().allowed) {
+        if (state.faceDetector.status === 'ready') {
+          startFaceDetectionLoop();
+        }
+        updateCameraControlsState();
+      }
     } catch (err) {
+      stopFaceDetectionLoop();
       let msg = 'Could not access camera.';
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
         msg = 'Camera permission denied. Please allow camera access in browser settings and tap Start Camera.';
@@ -726,6 +1050,16 @@
 
     if (!state.camera.stream || !el.selfieVideo.videoWidth) {
       showCameraFallback('Camera stream is not ready yet. Please wait a moment and try again.');
+      return;
+    }
+
+    if (state.faceDetector.status === 'loading') {
+      showCameraFallback('Face detector is still loading. Please wait a moment.');
+      return;
+    }
+
+    if (state.faceDetector.status === 'ready' && !state.faceDetector.gate.canCapture) {
+      showCameraFallback(state.faceDetector.gate.message || 'Center one clear face in the frame before capturing.');
       return;
     }
 
@@ -803,6 +1137,7 @@
   }
 
   function stopCameraStream() {
+    stopFaceDetectionLoop();
     if (state.camera.stream) {
       state.camera.stream.getTracks().forEach(function (track) {
         track.stop();
@@ -1633,6 +1968,13 @@
     el.startCameraBtn.addEventListener('click', startCamera);
     el.captureSelfieBtn.addEventListener('click', captureSelfie);
     el.retakeSelfieBtn.addEventListener('click', retakeSelfie);
+    el.retryDetectorBtn.addEventListener('click', async function () {
+      await initFaceDetector(true);
+      if (state.camera.stream && state.activeTab === 'attendance' && state.faceDetector.status === 'ready') {
+        startFaceDetectionLoop();
+      }
+      updateCameraControlsState();
+    });
     el.punchSubmitBtn.addEventListener('click', handlePunchSubmit);
 
     // Stop camera stream if page is hidden/minimized
@@ -1685,6 +2027,15 @@
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
   }
+
+  window.ClinicFaceUtils = Object.freeze({
+    evaluateFaceDetections: evaluateFaceDetections,
+    MEDIAPIPE_VISION_BUNDLE_URL: MEDIAPIPE_VISION_BUNDLE_URL,
+    MEDIAPIPE_WASM_DIR: MEDIAPIPE_WASM_DIR,
+    MEDIAPIPE_FACE_MODEL_URL: MEDIAPIPE_FACE_MODEL_URL,
+    FACE_MIN_CONFIDENCE: FACE_MIN_CONFIDENCE,
+    FACE_MIN_SIZE_RATIO: FACE_MIN_SIZE_RATIO
+  });
 
   document.addEventListener('DOMContentLoaded', bootstrap);
 })();
