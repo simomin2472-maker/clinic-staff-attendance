@@ -38,6 +38,8 @@
       selfieBase64: '',
       sizeKb: 0
     },
+    selectedPunchStaffId: '',
+    isSubmittingPunch: false,
     adminPasscode: sessionStorage.getItem(SESSION_PASSCODE_KEY) || '',
     payrollRows: [],
     payrollMonth: ''
@@ -78,6 +80,8 @@
     selfieStatusBadge: document.getElementById('selfieStatusBadge'),
     cameraFallbackBox: document.getElementById('cameraFallbackBox'),
     cameraPlaceholder: document.getElementById('cameraPlaceholder'),
+    cameraPlaceholderText: document.getElementById('cameraPlaceholderText'),
+    cameraHelperMsg: document.getElementById('cameraHelperMsg'),
     selfieVideo: document.getElementById('selfieVideo'),
     selfiePreviewImg: document.getElementById('selfiePreviewImg'),
     selfieCanvas: document.getElementById('selfieCanvas'),
@@ -115,6 +119,7 @@
     adminLoginSpinner: document.getElementById('adminLoginSpinner'),
     adminDashboard: document.getElementById('adminDashboard'),
     adminDashboardDate: document.getElementById('adminDashboardDate'),
+    adminActionFeedback: document.getElementById('adminActionFeedback'),
     adminRefreshBtn: document.getElementById('adminRefreshBtn'),
     adminLogoutBtn: document.getElementById('adminLogoutBtn'),
 
@@ -237,6 +242,7 @@
       setDefaultDatesFromIst(getCurrentIstDateStr());
       updateUiFromConfig();
       requestGpsLocation();
+      updateCameraControlsState();
       updatePunchButtonState();
       return;
     }
@@ -259,8 +265,7 @@
       populateStaffDropdowns();
       setDefaultDatesFromIst(state.config.Server_Date_IST || getCurrentIstDateStr());
       recalculateGpsDistance();
-      updateSelectedStaffStatus();
-      updatePunchButtonState();
+      handlePunchStaffSelectionChange();
     } catch (err) {
       el.globalErrorText.textContent = 'Could not connect to clinic attendance server: ' + err.message;
       el.globalErrorBanner.classList.remove('hidden');
@@ -338,6 +343,7 @@
     if (!el.leaveToDate.value) {
       el.leaveToDate.value = todayIst;
     }
+    el.leaveToDate.min = el.leaveFromDate.value || todayIst;
     if (!el.overrideDateInput.value) {
       el.overrideDateInput.value = todayIst;
     }
@@ -411,6 +417,25 @@
     return state.staff.find(function (s) {
       return s.Staff_ID === id;
     }) || null;
+  }
+
+  function handlePunchStaffSelectionChange() {
+    const currentId = el.punchStaffSelect.value;
+    if (currentId !== state.selectedPunchStaffId) {
+      state.selectedPunchStaffId = currentId;
+      el.cameraFallbackBox.classList.add('hidden');
+      el.staffPinInput.value = '';
+      clearCapturedSelfie();
+    } else {
+      const staff = getSelectedPunchStaff();
+      const st = staff ? (state.todayStatus[staff.Staff_ID] || { status: 'not_in' }) : null;
+      if (!staff || st.status === 'out') {
+        clearCapturedSelfie();
+      }
+    }
+    updateSelectedStaffStatus();
+    updateCameraControlsState();
+    updatePunchButtonState();
   }
 
   function updateSelectedStaffStatus() {
@@ -579,8 +604,67 @@
   /* ==========================================================================
    * LIVE CAMERA SELFIE & COMPRESSION (NO GALLERY UPLOAD)
    * ========================================================================== */
+  function getCameraEligibility() {
+    const staff = getSelectedPunchStaff();
+    if (!staff) {
+      return { allowed: false, reason: 'Select your name first to open camera.' };
+    }
+    const st = state.todayStatus[staff.Staff_ID] || { status: 'not_in' };
+    if (st.status === 'out') {
+      return { allowed: false, reason: 'Attendance already completed for today.' };
+    }
+    if (state.isSubmittingPunch) {
+      return { allowed: false, reason: 'Submitting attendance...' };
+    }
+    return { allowed: true, reason: '' };
+  }
+
+  function updateCameraControlsState() {
+    const elig = getCameraEligibility();
+    const hasCaptured = Boolean(state.camera.selfieBase64);
+    const hasStream = Boolean(state.camera.stream);
+
+    if (!elig.allowed) {
+      if (el.cameraPlaceholderText) {
+        el.cameraPlaceholderText.textContent = elig.reason;
+      }
+      el.cameraHelperMsg.textContent = elig.reason;
+      el.cameraHelperMsg.classList.remove('hidden');
+      el.startCameraBtn.disabled = true;
+      el.captureSelfieBtn.disabled = true;
+      el.retakeSelfieBtn.disabled = true;
+      return;
+    }
+
+    if (el.cameraPlaceholderText) {
+      el.cameraPlaceholderText.textContent = 'Tap Start Camera below to take a live selfie.';
+    }
+    el.cameraHelperMsg.classList.add('hidden');
+
+    if (hasCaptured) {
+      el.startCameraBtn.disabled = true;
+      el.captureSelfieBtn.disabled = true;
+      el.retakeSelfieBtn.disabled = false;
+    } else if (hasStream) {
+      el.startCameraBtn.disabled = true;
+      el.captureSelfieBtn.disabled = false;
+      el.retakeSelfieBtn.disabled = true;
+    } else {
+      el.startCameraBtn.disabled = false;
+      el.captureSelfieBtn.disabled = true;
+      el.retakeSelfieBtn.disabled = true;
+    }
+  }
+
   async function startCamera() {
     el.cameraFallbackBox.classList.add('hidden');
+
+    const elig = getCameraEligibility();
+    if (!elig.allowed) {
+      showCameraFallback(elig.reason);
+      updateCameraControlsState();
+      return;
+    }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showCameraFallback(
@@ -597,6 +681,13 @@
         audio: false
       });
 
+      // Guard if staff changed or logged out while permission prompt was open
+      if (!getCameraEligibility().allowed) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        updateCameraControlsState();
+        return;
+      }
+
       state.camera.stream = stream;
       el.selfieVideo.srcObject = stream;
       await el.selfieVideo.play();
@@ -605,9 +696,7 @@
       el.selfiePreviewImg.classList.add('hidden');
       el.selfieVideo.classList.remove('hidden');
 
-      el.startCameraBtn.disabled = true;
-      el.captureSelfieBtn.disabled = false;
-      el.retakeSelfieBtn.disabled = true;
+      updateCameraControlsState();
     } catch (err) {
       let msg = 'Could not access camera.';
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
@@ -618,6 +707,7 @@
         msg = 'Camera error: ' + err.message;
       }
       showCameraFallback(msg);
+      updateCameraControlsState();
     }
   }
 
@@ -627,6 +717,13 @@
   }
 
   function captureSelfie() {
+    const elig = getCameraEligibility();
+    if (!elig.allowed) {
+      showCameraFallback(elig.reason);
+      clearCapturedSelfie();
+      return;
+    }
+
     if (!state.camera.stream || !el.selfieVideo.videoWidth) {
       showCameraFallback('Camera stream is not ready yet. Please wait a moment and try again.');
       return;
@@ -667,32 +764,41 @@
     el.selfieStatusBadge.textContent = 'Captured (' + sizeKb + ' KB)';
     el.selfieStatusBadge.className = 'px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800';
 
-    el.startCameraBtn.disabled = true;
-    el.captureSelfieBtn.disabled = true;
-    el.retakeSelfieBtn.disabled = false;
-
+    updateCameraControlsState();
     updatePunchButtonState();
   }
 
   function retakeSelfie() {
+    if (!getCameraEligibility().allowed) {
+      return;
+    }
     clearCapturedSelfie();
     startCamera();
   }
 
   function clearCapturedSelfie() {
+    stopCameraStream();
     state.camera.selfieBase64 = '';
     state.camera.sizeKb = 0;
-    el.selfiePreviewImg.src = '';
+
+    el.selfiePreviewImg.removeAttribute('src');
     el.selfiePreviewImg.classList.add('hidden');
     el.selfieVideo.classList.add('hidden');
     el.cameraPlaceholder.classList.remove('hidden');
 
+    if (el.selfieCanvas) {
+      const ctx = el.selfieCanvas.getContext('2d');
+      if (ctx && el.selfieCanvas.width && el.selfieCanvas.height) {
+        ctx.clearRect(0, 0, el.selfieCanvas.width, el.selfieCanvas.height);
+      }
+      el.selfieCanvas.width = 0;
+      el.selfieCanvas.height = 0;
+    }
+
     el.selfieStatusBadge.textContent = 'Not Captured';
     el.selfieStatusBadge.className = 'px-2.5 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600';
 
-    el.startCameraBtn.disabled = false;
-    el.captureSelfieBtn.disabled = true;
-    el.retakeSelfieBtn.disabled = true;
+    updateCameraControlsState();
     updatePunchButtonState();
   }
 
@@ -705,6 +811,10 @@
     }
     if (el.selfieVideo.srcObject) {
       el.selfieVideo.srcObject = null;
+    }
+    el.selfieVideo.classList.add('hidden');
+    if (!state.camera.selfieBase64) {
+      el.cameraPlaceholder.classList.remove('hidden');
     }
   }
 
@@ -764,15 +874,26 @@
   }
 
   async function handlePunchSubmit() {
+    if (state.isSubmittingPunch) {
+      return;
+    }
     const staff = getSelectedPunchStaff();
     if (!staff) {
       return;
     }
 
     const st = state.todayStatus[staff.Staff_ID] || { status: 'not_in' };
+    if (st.status === 'out') {
+      updatePunchButtonState();
+      return;
+    }
     const action = st.status === 'in' ? 'punch_out' : 'punch_in';
 
+    state.isSubmittingPunch = true;
     el.punchSubmitBtn.disabled = true;
+    el.punchStaffSelect.disabled = true;
+    el.staffSearchInput.disabled = true;
+    updateCameraControlsState();
     el.punchSubmitSpinner.classList.remove('hidden');
     el.punchSubmitLabel.textContent = action === 'punch_in' ? 'Recording Punch In...' : 'Recording Punch Out...';
     el.punchConfirmationCard.classList.add('hidden');
@@ -817,9 +938,12 @@
     } catch (err) {
       el.punchBlockReason.textContent = err.message;
       el.punchBlockReason.classList.remove('hidden');
-      updatePunchButtonState();
     } finally {
+      state.isSubmittingPunch = false;
+      el.punchStaffSelect.disabled = false;
+      el.staffSearchInput.disabled = false;
       el.punchSubmitSpinner.classList.add('hidden');
+      updateCameraControlsState();
       updatePunchButtonState();
     }
   }
@@ -882,17 +1006,39 @@
       return;
     }
 
+    const staffId = el.leaveStaffSelect.value;
+    const fromDate = el.leaveFromDate.value;
+    const toDate = el.leaveToDate.value;
+    const reason = el.leaveReasonInput.value.trim();
+
+    if (!staffId) {
+      showLeaveFeedback('Please select your name first.', false);
+      return;
+    }
+    if (!fromDate || !toDate) {
+      showLeaveFeedback('Please select both From Date and To Date.', false);
+      return;
+    }
+    if (toDate < fromDate) {
+      showLeaveFeedback('To Date cannot be earlier than From Date.', false);
+      return;
+    }
+    if (!reason) {
+      showLeaveFeedback('Please enter a reason for the leave request.', false);
+      return;
+    }
+
     el.leaveSubmitBtn.disabled = true;
     el.leaveSubmitSpinner.classList.remove('hidden');
 
     try {
       const res = await apiPost({
         action: 'submit_leave',
-        staff_id: el.leaveStaffSelect.value,
+        staff_id: staffId,
         leave_type: el.leaveTypeSelect.value,
-        from_date: el.leaveFromDate.value,
-        to_date: el.leaveToDate.value,
-        reason: el.leaveReasonInput.value.trim()
+        from_date: fromDate,
+        to_date: toDate,
+        reason: reason
       });
 
       showLeaveFeedback(res.message + ' (' + res.request_id + ')', true);
@@ -953,9 +1099,22 @@
     }
   }
 
+  function showAdminFeedback(msg, isSuccess) {
+    if (!msg) {
+      el.adminActionFeedback.classList.add('hidden');
+      return;
+    }
+    el.adminActionFeedback.textContent = msg;
+    el.adminActionFeedback.className =
+      'rounded-xl p-3 text-xs sm:text-sm font-medium ' +
+      (isSuccess ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-rose-50 text-rose-800 border border-rose-200');
+    el.adminActionFeedback.classList.remove('hidden');
+  }
+
   function handleAdminLogout() {
     state.adminPasscode = '';
     sessionStorage.removeItem(SESSION_PASSCODE_KEY);
+    showAdminFeedback('', true);
     syncAdminAuthUi();
   }
 
@@ -979,13 +1138,15 @@
       renderAdminPendingLeaves(data.pending_leaves || []);
       populateAdminSettingsForm(data.settings || {});
       setDefaultDatesFromIst(data.today_date_ist);
+
+      await handleLoadPayroll();
     } catch (err) {
       if (err.message.toLowerCase().indexOf('passcode') !== -1) {
         handleAdminLogout();
         el.adminLoginError.textContent = err.message;
         el.adminLoginError.classList.remove('hidden');
       } else {
-        alert('Admin dashboard error: ' + err.message);
+        showAdminFeedback('Admin dashboard error: ' + err.message, false);
       }
     }
   }
@@ -1102,22 +1263,45 @@
 
     btn.disabled = true;
     try {
-      await apiPost({
+      const res = await apiPost({
         action: 'admin_review_leave',
         passcode: state.adminPasscode,
         request_id: requestId,
         status: status,
         admin_remark: remark
       });
+      showAdminFeedback(res.message || ('Leave request ' + status.toLowerCase() + '.'), true);
       await loadAdminDashboard();
     } catch (err) {
-      alert('Failed to update leave: ' + err.message);
+      showAdminFeedback('Failed to update leave: ' + err.message, false);
       btn.disabled = false;
     }
   }
 
   async function handleOverrideSubmit(e) {
     e.preventDefault();
+    const staffId = el.overrideStaffSelect.value;
+    const dateVal = el.overrideDateInput.value;
+    const inTime = el.overrideInTime.value;
+    const outTime = el.overrideOutTime.value;
+    const adminNote = el.overrideNoteInput.value.trim();
+
+    if (!staffId || !dateVal || !inTime) {
+      el.overrideFeedback.textContent = 'Staff, Date, and In Time are required.';
+      el.overrideFeedback.className = 'ml-2 text-xs font-medium text-rose-600';
+      return;
+    }
+    if (outTime && outTime <= inTime) {
+      el.overrideFeedback.textContent = 'Out Time must be later than In Time.';
+      el.overrideFeedback.className = 'ml-2 text-xs font-medium text-rose-600';
+      return;
+    }
+    if (!adminNote) {
+      el.overrideFeedback.textContent = 'Mandatory Admin Reason is required.';
+      el.overrideFeedback.className = 'ml-2 text-xs font-medium text-rose-600';
+      return;
+    }
+
     el.overrideFeedback.textContent = 'Saving...';
     el.overrideFeedback.className = 'ml-2 text-xs font-medium text-slate-500';
     el.overrideSubmitBtn.disabled = true;
@@ -1126,11 +1310,11 @@
       const res = await apiPost({
         action: 'admin_override_log',
         passcode: state.adminPasscode,
-        staff_id: el.overrideStaffSelect.value,
-        date: el.overrideDateInput.value,
-        in_time: el.overrideInTime.value,
-        out_time: el.overrideOutTime.value,
-        admin_note: el.overrideNoteInput.value.trim()
+        staff_id: staffId,
+        date: dateVal,
+        in_time: inTime,
+        out_time: outTime,
+        admin_note: adminNote
       });
 
       el.overrideFeedback.textContent = res.message;
@@ -1276,7 +1460,8 @@
 
   function handleSetClinicGpsHere() {
     if (!navigator.geolocation) {
-      alert('Geolocation is not supported in this browser.');
+      el.settingsFeedback.textContent = 'Geolocation is not supported in this browser.';
+      el.settingsFeedback.className = 'text-xs font-medium text-rose-600';
       return;
     }
     el.setClinicGpsHereBtn.disabled = true;
@@ -1308,7 +1493,8 @@
         }
       },
       function (err) {
-        alert('Could not fetch GPS: ' + err.message);
+        el.settingsFeedback.textContent = 'Could not fetch GPS: ' + err.message;
+        el.settingsFeedback.className = 'text-xs font-medium text-rose-600';
         el.setClinicGpsHereBtn.disabled = false;
         el.setClinicGpsHereBtn.textContent = 'Set Current Location as Clinic GPS';
       },
@@ -1352,6 +1538,13 @@
 
   async function handleAddStaff(e) {
     e.preventDefault();
+    const staffName = el.newStaffName.value.trim();
+    if (!staffName) {
+      el.addStaffFeedback.textContent = 'Staff Full Name is required.';
+      el.addStaffFeedback.className = 'text-xs font-medium text-rose-600';
+      return;
+    }
+
     el.addStaffBtn.disabled = true;
     el.addStaffFeedback.textContent = 'Adding staff member...';
     el.addStaffFeedback.className = 'text-xs font-medium text-slate-500';
@@ -1360,7 +1553,7 @@
       const res = await apiPost({
         action: 'admin_add_staff',
         passcode: state.adminPasscode,
-        name: el.newStaffName.value.trim(),
+        name: staffName,
         role: el.newStaffRole.value.trim(),
         phone: el.newStaffPhone.value.trim(),
         custom_shift_start: el.newStaffShift.value,
@@ -1388,11 +1581,8 @@
     // Stop live camera tracks when leaving Attendance tab to save phone battery
     if (tabName !== 'attendance') {
       stopCameraStream();
-      if (!state.camera.selfieBase64) {
-        el.startCameraBtn.disabled = false;
-        el.captureSelfieBtn.disabled = true;
-      }
     }
+    updateCameraControlsState();
 
     el.navTabBtns.forEach(function (btn) {
       const isActive = btn.getAttribute('data-tab') === tabName;
@@ -1431,13 +1621,11 @@
     // Tab 1 events
     el.staffSearchInput.addEventListener('input', function () {
       renderPunchStaffOptions(el.staffSearchInput.value);
-      updateSelectedStaffStatus();
-      updatePunchButtonState();
+      handlePunchStaffSelectionChange();
     });
     el.punchStaffSelect.addEventListener('change', function () {
       el.punchConfirmationCard.classList.add('hidden');
-      updateSelectedStaffStatus();
-      updatePunchButtonState();
+      handlePunchStaffSelectionChange();
     });
     el.staffPinInput.addEventListener('input', updatePunchButtonState);
     el.refreshGpsBtn.addEventListener('click', requestGpsLocation);
@@ -1451,11 +1639,18 @@
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) {
         stopCameraStream();
+        updateCameraControlsState();
       }
     });
 
     // Tab 2 events
     el.leaveStaffSelect.addEventListener('change', loadStaffLeaves);
+    el.leaveFromDate.addEventListener('change', function () {
+      el.leaveToDate.min = el.leaveFromDate.value || '';
+      if (el.leaveToDate.value && el.leaveFromDate.value && el.leaveToDate.value < el.leaveFromDate.value) {
+        el.leaveToDate.value = el.leaveFromDate.value;
+      }
+    });
     el.refreshLeavesBtn.addEventListener('click', loadStaffLeaves);
     el.leaveForm.addEventListener('submit', handleLeaveSubmit);
 
@@ -1473,6 +1668,7 @@
 
     el.overrideForm.addEventListener('submit', handleOverrideSubmit);
     el.loadPayrollBtn.addEventListener('click', handleLoadPayroll);
+    el.payrollMonthInput.addEventListener('change', handleLoadPayroll);
     el.downloadCsvBtn.addEventListener('click', handleDownloadCsv);
 
     el.settingGpsTestModeToggle.addEventListener('change', handleGpsTestModeToggle);

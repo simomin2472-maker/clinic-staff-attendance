@@ -174,7 +174,10 @@ function setupClinicAttendance() {
       .setValues(SAMPLE_STAFF);
   }
 
-  // 6. Install time-driven triggers cleanly (removing duplicates first)
+  // 6. Seed current IST month rows immediately in Monthly_Summary
+  syncMonthlySummary(ss, formatIstMonth_(new Date()), getSettingsMap_(ss));
+
+  // 7. Install time-driven triggers cleanly (removing duplicates first)
   installTriggers_();
 
   Logger.log('Setup complete. Selfie Folder ID: ' + folderId);
@@ -485,13 +488,13 @@ function handleInit_(ss) {
     config: {
       Clinic_Title: getClinicTitle_(settings),
       GPS_Test_Mode: String(settings.GPS_Test_Mode || 'ON').toUpperCase(),
-      Clinic_Lat: Number(settings.Clinic_Lat || 0),
-      Clinic_Lng: Number(settings.Clinic_Lng || 0),
-      Allowed_Radius_Meters: Number(settings.Allowed_Radius_Meters || 100),
+      Clinic_Lat: numSetting_(settings.Clinic_Lat, 0),
+      Clinic_Lng: numSetting_(settings.Clinic_Lng, 0),
+      Allowed_Radius_Meters: numSetting_(settings.Allowed_Radius_Meters, 100),
       Selfie_Required: String(settings.Selfie_Required || 'YES').toUpperCase(),
       Shift_Start: String(settings.Shift_Start || '10:00'),
       Shift_End: String(settings.Shift_End || '19:00'),
-      Grace_Minutes: Number(settings.Grace_Minutes || 15),
+      Grace_Minutes: numSetting_(settings.Grace_Minutes, 15),
       Server_Date_IST: todayIst,
       Server_Time_IST: timeIst
     },
@@ -569,8 +572,11 @@ function handlePunchIn_(ss, payload) {
   // Live Selfie requirement
   const selfieRequired = isYes_(settings.Selfie_Required || 'YES');
   const selfieBase64 = String(payload.selfie_base64 || '').trim();
-  if (selfieRequired && !selfieBase64) {
-    return { ok: false, error: 'Live selfie is required to Punch In.' };
+  if (selfieRequired && !isValidSelfieBase64_(selfieBase64)) {
+    return { ok: false, error: 'Valid live selfie image is required to Punch In.' };
+  }
+  if (selfieBase64 && !isValidSelfieBase64_(selfieBase64)) {
+    return { ok: false, error: 'Invalid selfie image format.' };
   }
 
   let selfieUrl = '';
@@ -581,7 +587,7 @@ function handlePunchIn_(ss, payload) {
 
   // Late calculation against Custom_Shift_Start || Shift_Start + Grace_Minutes
   const effectiveShiftStart = normalizeTimeStr_(staff.Custom_Shift_Start) || normalizeTimeStr_(settings.Shift_Start) || '10:00';
-  const graceMinutes = Number(settings.Grace_Minutes || 15);
+  const graceMinutes = numSetting_(settings.Grace_Minutes, 15);
   const lateCalc = calculateLate_(timeIst, effectiveShiftStart, graceMinutes);
 
   const logId = 'LOG-' + Utilities.formatDate(now, IST_TIMEZONE, 'yyyyMMdd-HHmmss') + '-' + staffId;
@@ -608,9 +614,11 @@ function handlePunchIn_(ss, payload) {
   ];
 
   const nextRow = logsSheet.getLastRow() + 1;
-  logsSheet.getRange(nextRow, 1, 1, SHEET_HEADERS.Daily_Logs.length).setValues([newRow]);
   logsSheet.getRange(nextRow, 2).setNumberFormat('@');
   logsSheet.getRange(nextRow, 5, 1, 2).setNumberFormat('@');
+  logsSheet.getRange(nextRow, 1, 1, SHEET_HEADERS.Daily_Logs.length).setValues([newRow]);
+
+  syncMonthlySummary(ss, todayIst.slice(0, 7), settings);
 
   return {
     ok: true,
@@ -666,8 +674,11 @@ function handlePunchOut_(ss, payload) {
   // Live Selfie requirement
   const selfieRequired = isYes_(settings.Selfie_Required || 'YES');
   const selfieBase64 = String(payload.selfie_base64 || '').trim();
-  if (selfieRequired && !selfieBase64) {
-    return { ok: false, error: 'Live selfie is required to Punch Out.' };
+  if (selfieRequired && !isValidSelfieBase64_(selfieBase64)) {
+    return { ok: false, error: 'Valid live selfie image is required to Punch Out.' };
+  }
+  if (selfieBase64 && !isValidSelfieBase64_(selfieBase64)) {
+    return { ok: false, error: 'Invalid selfie image format.' };
   }
 
   let selfieUrl = '';
@@ -688,6 +699,8 @@ function handlePunchOut_(ss, payload) {
   logsSheet.getRange(rowNum, 14).setValue(gpsCheck.coordsStr);                   // Out_Coords
   logsSheet.getRange(rowNum, 15).setValue(gpsCheck.gpsMode);                     // GPS_Mode_Used
   logsSheet.getRange(rowNum, 17).setValue(selfieUrl);                            // Out_Selfie_URL
+
+  syncMonthlySummary(ss, todayIst.slice(0, 7), settings);
 
   return {
     ok: true,
@@ -748,8 +761,8 @@ function handleSubmitLeave_(ss, payload) {
   ];
 
   const nextRow = leaveSheet.getLastRow() + 1;
-  leaveSheet.getRange(nextRow, 1, 1, SHEET_HEADERS.Leave_Requests.length).setValues([newRow]);
   leaveSheet.getRange(nextRow, 6, 1, 2).setNumberFormat('@');
+  leaveSheet.getRange(nextRow, 1, 1, SHEET_HEADERS.Leave_Requests.length).setValues([newRow]);
 
   // Notify admin immediately by email
   const adminEmail = getValidAdminEmail_(settings);
@@ -920,6 +933,10 @@ function handleAdminReviewLeave_(ss, settings, payload) {
       leaveSheet.getRange(rowNum, 10).setValue(reviewedAtIst);
       leaveSheet.getRange(rowNum, 11).setValue(remark);
 
+      const fromDate = normalizeDateStr_(data[i][5]);
+      const toDate = normalizeDateStr_(data[i][6]);
+      syncMonthlySummaryForDateRange_(ss, fromDate, toDate, settings);
+
       return {
         ok: true,
         message: 'Leave request marked as ' + newStatus + '.',
@@ -950,15 +967,15 @@ function handleAdminOverrideLog_(ss, settings, payload) {
   if (!inTime) {
     return { ok: false, error: 'In Time (HH:MM) is required for manual correction.' };
   }
-  if (outTime && timeToMinutes_(outTime) < timeToMinutes_(inTime)) {
-    return { ok: false, error: 'Out Time cannot be earlier than In Time.' };
+  if (outTime && timeToMinutes_(outTime) <= timeToMinutes_(inTime)) {
+    return { ok: false, error: 'Out Time must be later than In Time.' };
   }
   if (!adminNote) {
     return { ok: false, error: 'Mandatory Admin Note/Reason is required.' };
   }
 
   const effectiveShiftStart = normalizeTimeStr_(staff.Custom_Shift_Start) || normalizeTimeStr_(settings.Shift_Start) || '10:00';
-  const graceMinutes = Number(settings.Grace_Minutes || 15);
+  const graceMinutes = numSetting_(settings.Grace_Minutes, 15);
   const lateCalc = calculateLate_(inTime, effectiveShiftStart, graceMinutes);
 
   let workedHours = '';
@@ -1009,10 +1026,12 @@ function handleAdminOverrideLog_(ss, settings, payload) {
       adminNote
     ];
     const nextRow = logsSheet.getLastRow() + 1;
-    logsSheet.getRange(nextRow, 1, 1, SHEET_HEADERS.Daily_Logs.length).setValues([newRow]);
     logsSheet.getRange(nextRow, 2).setNumberFormat('@');
     logsSheet.getRange(nextRow, 5, 1, 2).setNumberFormat('@');
+    logsSheet.getRange(nextRow, 1, 1, SHEET_HEADERS.Daily_Logs.length).setValues([newRow]);
   }
+
+  syncMonthlySummary(ss, targetDate.slice(0, 7), settings);
 
   return {
     ok: true,
@@ -1030,6 +1049,38 @@ function handleAdminUpdateSettings_(ss, payload) {
     return { ok: false, error: 'settings object is required.' };
   }
 
+  // Validate incoming values before writing
+  for (let i = 0; i < EDITABLE_SETTINGS_KEYS.length; i++) {
+    const key = EDITABLE_SETTINGS_KEYS[i];
+    if (!Object.prototype.hasOwnProperty.call(incoming, key)) {
+      continue;
+    }
+    const raw = String(incoming[key]).trim();
+    if (key === 'Allowed_Radius_Meters') {
+      const n = Number(raw);
+      if (!isFinite(n) || n < 10) {
+        return { ok: false, error: 'Allowed Radius must be at least 10 meters.' };
+      }
+    } else if (key === 'Grace_Minutes') {
+      const n = Number(raw);
+      if (!isFinite(n) || n < 0) {
+        return { ok: false, error: 'Grace Minutes cannot be negative.' };
+      }
+    } else if (key === 'Clinic_Lat') {
+      const n = Number(raw);
+      if (raw === '' || !isFinite(n) || n < -90 || n > 90) {
+        return { ok: false, error: 'Clinic Latitude must be between -90 and 90.' };
+      }
+    } else if (key === 'Clinic_Lng') {
+      const n = Number(raw);
+      if (raw === '' || !isFinite(n) || n < -180 || n > 180) {
+        return { ok: false, error: 'Clinic Longitude must be between -180 and 180.' };
+      }
+    } else if ((key === 'Shift_Start' || key === 'Shift_End') && !normalizeTimeStr_(raw)) {
+      return { ok: false, error: key + ' must be in HH:MM format.' };
+    }
+  }
+
   const updatedKeys = [];
   EDITABLE_SETTINGS_KEYS.forEach(function (key) {
     if (Object.prototype.hasOwnProperty.call(incoming, key)) {
@@ -1039,6 +1090,9 @@ function handleAdminUpdateSettings_(ss, payload) {
       }
       if (key === 'Selfie_Required') {
         val = val.toUpperCase() === 'NO' ? 'NO' : 'YES';
+      }
+      if (key === 'Shift_Start' || key === 'Shift_End') {
+        val = normalizeTimeStr_(val);
       }
       setSettingValue_(ss, key, val);
       updatedKeys.push(key);
@@ -1058,7 +1112,7 @@ function handleAdminMonthlySummary_(ss, settings, payload) {
     return { ok: false, error: 'Month must be in YYYY-MM format.' };
   }
 
-  const summaryRows = getMonthlySummary(ss, settings, month);
+  const summaryRows = syncMonthlySummary(ss, month, settings);
   return {
     ok: true,
     month: month,
@@ -1112,6 +1166,7 @@ function handleAdminAddStaff_(ss, payload) {
   ];
 
   staffSheet.getRange(nextRow, 1, 1, SHEET_HEADERS.Staff.length).setNumberFormat('@').setValues([newRow]);
+  syncMonthlySummary(ss, formatIstMonth_(new Date()));
 
   return {
     ok: true,
@@ -1130,14 +1185,14 @@ function handleAdminAddStaff_(ss, payload) {
  * ============================================================================ */
 
 /**
- * Computes monthly attendance summary for YYYY-MM and syncs Monthly_Summary tab.
+ * Computes monthly attendance summary for YYYY-MM and syncs Monthly_Summary tab in-place.
  */
-function getMonthlySummary(ss, settings, monthStr) {
+function syncMonthlySummary(ss, monthStr, settings) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
   const cfg = settings || getSettingsMap_(spreadsheet);
   const month = monthStr || formatIstMonth_(new Date());
 
-  const latesPerHalfDay = Math.max(1, Number(cfg.Lates_Per_Half_Day || 3));
+  const latesPerHalfDay = Math.max(1, numSetting_(cfg.Lates_Per_Half_Day, 3));
   const activeStaff = getStaffList_(spreadsheet).filter(function (s) {
     return isYes_(s.Active);
   });
@@ -1212,6 +1267,38 @@ function getMonthlySummary(ss, settings, monthStr) {
   return summary;
 }
 
+function getMonthlySummary(ss, settings, monthStr) {
+  return syncMonthlySummary(ss, monthStr, settings);
+}
+
+function syncMonthlySummaryForDateRange_(ss, fromDateStr, toDateStr, settings) {
+  if (!isValidDateStr_(fromDateStr) || !isValidDateStr_(toDateStr)) {
+    syncMonthlySummary(ss, formatIstMonth_(new Date()), settings);
+    return;
+  }
+  const startMonth = fromDateStr.slice(0, 7);
+  const endMonth = toDateStr.slice(0, 7);
+  const startParts = startMonth.split('-').map(Number);
+  const endParts = endMonth.split('-').map(Number);
+
+  let y = startParts[0];
+  let m = startParts[1];
+  const endY = endParts[0];
+  const endM = endParts[1];
+
+  let safety = 0;
+  while ((y < endY || (y === endY && m <= endM)) && safety < 24) {
+    const ym = String(y).padStart(4, '0') + '-' + String(m).padStart(2, '0');
+    syncMonthlySummary(ss, ym, settings);
+    m++;
+    if (m > 12) {
+      m = 1;
+      y++;
+    }
+    safety++;
+  }
+}
+
 function syncMonthlySummarySheet_(ss, month, summaryRows) {
   const sheet = ss.getSheetByName(SHEET_NAMES.MONTHLY_SUMMARY);
   const existing = readSheetObjects_(sheet, SHEET_HEADERS.Monthly_Summary);
@@ -1222,7 +1309,7 @@ function syncMonthlySummarySheet_(ss, month, summaryRows) {
     .map(function (r) {
       return [
         normalizeMonthStr_(r.Month),
-        r.Staff_ID,
+        String(r.Staff_ID || '').trim(),
         r.Staff_Name,
         Number(r.Present_Full || 0),
         Number(r.Half_Days || 0),
@@ -1259,8 +1346,8 @@ function syncMonthlySummarySheet_(ss, month, summaryRows) {
     sheet.getRange(2, 1, lastRow - 1, SHEET_HEADERS.Monthly_Summary.length).clearContent();
   }
   if (combined.length > 0) {
-    sheet.getRange(2, 1, combined.length, SHEET_HEADERS.Monthly_Summary.length).setValues(combined);
     sheet.getRange(2, 1, combined.length, 2).setNumberFormat('@');
+    sheet.getRange(2, 1, combined.length, SHEET_HEADERS.Monthly_Summary.length).setValues(combined);
   }
 }
 
@@ -1368,51 +1455,72 @@ function sendDailyMorningSummary() {
     (notInList.length ? '<ul><li>' + notInList.map(escapeHtml_).join('</li><li>') + '</li></ul>' : '<p style="color:#0f766e;">All active staff have punched in.</p>') +
     '</div>';
 
-  MailApp.sendEmail({ to: adminEmail, subject: subject, htmlBody: htmlBody });
+  try {
+    MailApp.sendEmail({ to: adminEmail, subject: subject, htmlBody: htmlBody });
+  } catch (mailErr) {
+    Logger.log('Morning summary email failed: ' + mailErr);
+  }
 }
 
 /**
  * Daily around 9:30 PM IST: flags rows with In_Time_IST present and Out_Time_IST empty.
  */
 function flagMissedPunchOuts() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const settings = getSettingsMap_(ss);
-  const todayIst = formatIstDate_(new Date());
+  const lock = LockService.getScriptLock();
+  let lockAcquired = false;
 
-  const logsSheet = ss.getSheetByName(SHEET_NAMES.DAILY_LOGS);
-  const lastRow = logsSheet.getLastRow();
-  if (lastRow <= 1) {
-    return;
-  }
+  try {
+    lock.waitLock(15000);
+    lockAcquired = true;
 
-  const values = logsSheet.getRange(2, 1, lastRow - 1, SHEET_HEADERS.Daily_Logs.length).getValues();
-  const missedStaff = [];
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const settings = getSettingsMap_(ss);
+    const todayIst = formatIstDate_(new Date());
 
-  for (let i = 0; i < values.length; i++) {
-    const rowDate = normalizeDateStr_(values[i][1]);
-    const inTime = normalizeTimeStr_(values[i][4]);
-    const outTime = normalizeTimeStr_(values[i][5]);
+    const logsSheet = ss.getSheetByName(SHEET_NAMES.DAILY_LOGS);
+    const lastRow = logsSheet.getLastRow();
+    const missedStaff = [];
 
-    if (rowDate === todayIst && inTime && !outTime) {
-      const rowNum = i + 2;
-      logsSheet.getRange(rowNum, 10).setValue('Missed Out');
-      missedStaff.push(String(values[i][3]) + ' (' + String(values[i][2]) + ') — In: ' + inTime + ' IST');
+    if (lastRow > 1) {
+      const values = logsSheet.getRange(2, 1, lastRow - 1, SHEET_HEADERS.Daily_Logs.length).getValues();
+      for (let i = 0; i < values.length; i++) {
+        const rowDate = normalizeDateStr_(values[i][1]);
+        const inTime = normalizeTimeStr_(values[i][4]);
+        const outTime = normalizeTimeStr_(values[i][5]);
+
+        if (rowDate === todayIst && inTime && !outTime) {
+          const rowNum = i + 2;
+          logsSheet.getRange(rowNum, 10).setValue('Missed Out');
+          missedStaff.push(String(values[i][3]) + ' (' + String(values[i][2]) + ') — In: ' + inTime + ' IST');
+        }
+      }
     }
-  }
 
-  const adminEmail = getValidAdminEmail_(settings);
-  if (missedStaff.length > 0 && adminEmail) {
-    const clinicTitle = getClinicTitle_(settings);
-    const subject = '[' + clinicTitle + '] Missed Punch-Out Alert — ' + todayIst;
-    const htmlBody =
-      '<div style="font-family:Arial,sans-serif;color:#1e293b;max-width:560px;">' +
-      '<h2 style="color:#b91c1c;margin-bottom:6px;">' + escapeHtml_(clinicTitle) + ' — Missed Punch-Out Alert</h2>' +
-      '<p>The following staff punched in on <strong>' + escapeHtml_(todayIst) + '</strong> but did not punch out, and were marked <strong>Missed Out</strong>:</p>' +
-      '<ul><li>' + missedStaff.map(escapeHtml_).join('</li><li>') + '</li></ul>' +
-      '<p style="color:#64748b;font-size:12px;">You can manually correct their Out Time from the Admin Panel.</p>' +
-      '</div>';
+    // Always sync current month summary inside lock
+    syncMonthlySummary(ss, todayIst.slice(0, 7), settings);
 
-    MailApp.sendEmail({ to: adminEmail, subject: subject, htmlBody: htmlBody });
+    const adminEmail = getValidAdminEmail_(settings);
+    if (missedStaff.length > 0 && adminEmail) {
+      const clinicTitle = getClinicTitle_(settings);
+      const subject = '[' + clinicTitle + '] Missed Punch-Out Alert — ' + todayIst;
+      const htmlBody =
+        '<div style="font-family:Arial,sans-serif;color:#1e293b;max-width:560px;">' +
+        '<h2 style="color:#b91c1c;margin-bottom:6px;">' + escapeHtml_(clinicTitle) + ' — Missed Punch-Out Alert</h2>' +
+        '<p>The following staff punched in on <strong>' + escapeHtml_(todayIst) + '</strong> but did not punch out, and were marked <strong>Missed Out</strong>:</p>' +
+        '<ul><li>' + missedStaff.map(escapeHtml_).join('</li><li>') + '</li></ul>' +
+        '<p style="color:#64748b;font-size:12px;">You can manually correct their Out Time from the Admin Panel.</p>' +
+        '</div>';
+
+      try {
+        MailApp.sendEmail({ to: adminEmail, subject: subject, htmlBody: htmlBody });
+      } catch (mailErr) {
+        Logger.log('Missed punch-out email failed: ' + mailErr);
+      }
+    }
+  } finally {
+    if (lockAcquired) {
+      lock.releaseLock();
+    }
   }
 }
 
@@ -1467,7 +1575,7 @@ function getSettingsMap_(ss) {
     const key = String(r[0] || '').trim();
     if (key) {
       const rawVal = r[1];
-      if (rawVal instanceof Date) {
+      if (isDateObj_(rawVal)) {
         if (key === 'Shift_Start' || key === 'Shift_End') {
           map[key] = normalizeTimeStr_(rawVal);
         } else {
@@ -1592,6 +1700,10 @@ function findLogRowForStaffDate_(logsSheet, dateStr, staffId) {
       SHEET_HEADERS.Daily_Logs.forEach(function (h, idx) {
         obj[h] = values[i][idx];
       });
+      obj.Date = rowDate;
+      obj.Staff_ID = rowStaffId;
+      obj.In_Time_IST = normalizeTimeStr_(obj.In_Time_IST);
+      obj.Out_Time_IST = normalizeTimeStr_(obj.Out_Time_IST);
       return { rowIndex: i + 2, data: obj };
     }
   }
@@ -1621,15 +1733,27 @@ function readSheetObjects_(sheet, headers) {
 }
 
 function validateGps_(settings, rawLat, rawLng) {
+  if (
+    typeof rawLat === 'boolean' ||
+    typeof rawLng === 'boolean' ||
+    rawLat === '' ||
+    rawLng === '' ||
+    rawLat === null ||
+    rawLng === null ||
+    rawLat === undefined ||
+    rawLng === undefined
+  ) {
+    return { ok: false, error: 'Valid GPS coordinates are required. Please enable location access.' };
+  }
   const lat = Number(rawLat);
   const lng = Number(rawLng);
-  if (!isFinite(lat) || !isFinite(lng) || rawLat === '' || rawLng === '' || rawLat === null || rawLng === null) {
+  if (!isFinite(lat) || !isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
     return { ok: false, error: 'Valid GPS coordinates are required. Please enable location access.' };
   }
 
-  const clinicLat = Number(settings.Clinic_Lat || 0);
-  const clinicLng = Number(settings.Clinic_Lng || 0);
-  const allowedMeters = Number(settings.Allowed_Radius_Meters || 100);
+  const clinicLat = numSetting_(settings.Clinic_Lat, 0);
+  const clinicLng = numSetting_(settings.Clinic_Lng, 0);
+  const allowedMeters = numSetting_(settings.Allowed_Radius_Meters, 100);
   const testMode = String(settings.GPS_Test_Mode || 'ON').toUpperCase() === 'ON';
   const distanceMeters = Math.round(haversineMeters_(lat, lng, clinicLat, clinicLng));
 
@@ -1660,6 +1784,25 @@ function haversineMeters_(lat1, lon1, lat2, lon2) {
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
+}
+
+function isValidSelfieBase64_(input) {
+  const str = String(input || '').trim();
+  const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(str);
+  if (!match) {
+    return false;
+  }
+  const b64 = match[2].replace(/\s+/g, '');
+  // Require non-trivial base64 payload (~>= 64 bytes)
+  return b64.length >= 88;
+}
+
+function numSetting_(val, fallback) {
+  if (val === '' || val === null || val === undefined) {
+    return fallback;
+  }
+  const n = Number(val);
+  return isFinite(n) ? n : fallback;
 }
 
 function saveSelfieToDrive_(ss, settings, base64Input, fileName) {
@@ -1718,8 +1861,8 @@ function calculateWorkedHours_(inTimeStr, outTimeStr) {
 }
 
 function deriveDayStatus_(workedHours, settings) {
-  const fullMin = Number(settings.Full_Day_Min_Hours || 7.5);
-  const halfMin = Number(settings.Half_Day_Min_Hours || 4.0);
+  const fullMin = numSetting_(settings.Full_Day_Min_Hours, 7.5);
+  const halfMin = numSetting_(settings.Half_Day_Min_Hours, 4.0);
   if (workedHours >= fullMin) {
     return 'Present';
   }
@@ -1749,12 +1892,16 @@ function formatIstTimestamp_(date) {
   return Utilities.formatDate(date, IST_TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
 }
 
+function isDateObj_(val) {
+  return Boolean(val) && (val instanceof Date || Object.prototype.toString.call(val) === '[object Date]');
+}
+
 function normalizeDateStr_(val) {
   if (!val) {
     return '';
   }
-  if (val instanceof Date) {
-    return Utilities.formatDate(val, IST_TIMEZONE, 'yyyy-MM-dd');
+  if (isDateObj_(val)) {
+    return isNaN(val.getTime()) ? '' : Utilities.formatDate(val, IST_TIMEZONE, 'yyyy-MM-dd');
   }
   const str = String(val).trim();
   const match = /^(\d{4}-\d{2}-\d{2})/.exec(str);
@@ -1765,8 +1912,8 @@ function normalizeMonthStr_(val) {
   if (!val) {
     return '';
   }
-  if (val instanceof Date) {
-    return Utilities.formatDate(val, IST_TIMEZONE, 'yyyy-MM');
+  if (isDateObj_(val)) {
+    return isNaN(val.getTime()) ? '' : Utilities.formatDate(val, IST_TIMEZONE, 'yyyy-MM');
   }
   const str = String(val).trim();
   const match = /^(\d{4}-\d{2})/.exec(str);
@@ -1777,8 +1924,8 @@ function normalizeTimeStr_(val) {
   if (val === '' || val === null || val === undefined) {
     return '';
   }
-  if (val instanceof Date) {
-    return Utilities.formatDate(val, IST_TIMEZONE, 'HH:mm');
+  if (isDateObj_(val)) {
+    return isNaN(val.getTime()) ? '' : Utilities.formatDate(val, IST_TIMEZONE, 'HH:mm');
   }
   const str = String(val).trim();
   const match = /^(\d{1,2}):(\d{2})/.exec(str);
@@ -1797,7 +1944,13 @@ function timeToMinutes_(hhmm) {
 }
 
 function isValidDateStr_(str) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(String(str || ''));
+  const s = String(str || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return false;
+  }
+  const p = s.split('-').map(Number);
+  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2]));
+  return d.getUTCFullYear() === p[0] && d.getUTCMonth() === p[1] - 1 && d.getUTCDate() === p[2];
 }
 
 function parseYmdUtc_(ymd) {
